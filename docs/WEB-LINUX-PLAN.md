@@ -1,6 +1,6 @@
 # Web + Linux/Pi version: detailed plan
 
-Status: plan, nothing built yet. Decided 2026-11-30. Summary lives in [PLAN.md](../PLAN.md) section 10; this file is the working document.
+Status: plan, fully worked out 2026-11-30 (sections 4b and 13 to 18 added); nothing built yet. Decided 2026-11-30. Summary lives in [PLAN.md](../PLAN.md) section 10; this file is the working document.
 Branch: `web-linux`. Build and tests run on Windows (`dotnet build`, `dotnet test`); the Pi is tested by hand.
 
 ## 0. Decisions (from the conversation)
@@ -82,6 +82,44 @@ The Windows project is only referenced on Windows builds (`Condition="$([MSBuild
 7. `IDeletionConfirmer` stays synchronous; the web implementation blocks the job thread on a `TaskCompletionSource` until the person answers (section 6.4). No answer within the time-out means "no".
 8. `ServiceRegistration` (DAL): split into neutral part and platform part. Catalog access becomes per job (section 7).
 
+## 4b. Paths and names across Windows and Linux (found in the code, 2026-11-30)
+
+This is the biggest hidden Windows tie, and the first version of this plan missed it. The catalog stores **paths relative to the volume root, with `\` as separator, in a `COLLATE NOCASE` column** (`UNIQUE(disk_id, path)`; 60 MB for 141,525 files, about 425 bytes per file). The BLL builds and compares paths with `"\\"` in about 60 places (`ScanService`, `ConsolidationService`, `ConsolidationPlanner`, `CleanupService`, `RunStateService`, `PathSafetyValidator`) and uses `Path.GetFullPath`, `Directory.*` and `File.*` directly in 11 files.
+
+### Decision: the catalog format stays exactly as it is
+- Catalog path = relative to the volume root, `\` separators, case-insensitive. Existing catalogs, `merge`, the report and the copy plan keep working, and a catalog made on the Pi merges with one made on the PC.
+- A Linux walker converts `/` to `\` on the way in. Reading a file converts back. So **one conversion layer sits at the DAL edge**, and the BLL keeps its `\` logic.
+
+### New BLL interface `IPathRules` (implemented per OS in the DAL)
+| Member | Windows | Linux |
+|---|---|---|
+| `string NativeSeparator` | `\` | `/` |
+| `string ToNative(string volumeRoot, string catalogPath)` | `root + path` | `root + path.Replace('\\','/')`, then decode the backslash escape (below) |
+| `string ToCatalog(string volumeRoot, string nativeFullPath)` | strip root | strip root, `/` to `\`, encode the escape |
+| `StringComparison PathComparison` | OrdinalIgnoreCase | **OrdinalIgnoreCase for catalog paths** (they are catalog paths); native comparisons use `Ordinal` |
+| `bool IsRooted(string)` / `string RootOf(string)` | `C:\`, `\\?\` | `/`, `/mnt/recovery/<id>` |
+
+Steps in the BLL: services take `IPathRules` through the constructor; every `root.EndsWith('\\') ? root : root + "\\"` and every `File.*`/`Directory.*` call on a catalog path goes through it. This is a mechanical change of about 60 lines, with the existing 68 tests as the safety net, done **before** any Linux code (M1 step 3).
+
+### Names that Linux allows and the catalog cannot hold
+| Case | What happens today (Windows) | Decision for Linux sources |
+|---|---|---|
+| A name contains `\` (legal on ext4) | cannot occur | Encoded as `⧵` (U+29F5) in the catalog and decoded again by `ToNative`. A name that already contains `⧵` is reported as an error and skipped (practically never). |
+| Two names that differ only in case in one folder (`A.jpg`, `a.jpg`) | cannot occur | The catalog is case-insensitive, so the second file would break `UNIQUE(disk_id, path)`. **v1:** the second file is *not* catalogued, counted as "name clash (upper/lower case)", and listed in the report with a warning that it is not copied. **Later:** a reversible suffix (`~case2`) stored with a side table. Shown as a risk, not hidden. |
+| Name is not valid UTF-8 (old Latin-1 names) | cannot occur | .NET replaces the bad bytes by U+FFFD, and the file can no longer be opened by that name. The walker checks that the name round-trips; if not, the file is listed as "unreadable name" (error text in the catalog) and counted. Never silently skipped. |
+| Folder names `lost+found`, `.Trash-1000`, `.Trash-1001`, `$RECYCLE.BIN`, `System Volume Information` | n/a | Added to the skip list in `dictionaries.xml`. `.Trash-*` needs a prefix rule: add `skipFolderPrefix` entries next to `skipFolder`. |
+| Sockets, FIFOs, device nodes | n/a | Walker yields **regular files only**. Symlinks are never followed (already so). Hard links count as separate files, same as on NTFS. |
+| Permissions on ext4/xfs/btrfs (files owned by another uid, mode 0600) | n/a | See section 5.4: the service gets `CAP_DAC_READ_SEARCH` (read-only bypass). NTFS/exFAT/FAT mounts use `uid`/`gid`/`umask=0222`. |
+
+### Names that Windows destinations cannot hold (copy plan, Linux source to NTFS/exFAT/FAT32)
+- Characters `< > : " | ? *`, trailing space or dot, reserved names (`CON`, `NUL`, `COM1` …), names over 255 UTF-16 characters, full paths over 260 characters (Windows already warns for those).
+- New pure BLL class `DestinationNameRules` (like `FileTagger`: static, tested): input name + destination file system, output a legal name. Illegal characters become `_`; a clash with an existing name gets ` (2)` (the existing never-overwrite rule). The plan shows each renamed file in its own "renamed" list, so nothing changes name unseen.
+- Reverse direction (NTFS source to ext4 destination) needs no change; ext4 allows everything except `/` and NUL, and has a 255-**byte** name limit (long Chinese or emoji names need checking: `DestinationNameRules` counts UTF-8 bytes for ext4/xfs/btrfs).
+- Modified times: FAT/exFAT round them (existing handling, risk table item 9); ext4 stores nanoseconds, which the catalog keeps as ticks. No change needed.
+
+### Volume identity across OSes (follow-up to section 4 item 5)
+`VolumeSerial.Normalize()` = upper case, remove `-`. NTFS: Windows `GetVolumeInformation` gives a 32-bit serial, while Linux `blkid` gives the full 64-bit NTFS serial (boot sector offset 0x48). The 32-bit value is derived from the 64-bit one, but **which half, and whether the two OSes agree, must be checked on a real disk** (M0). If they do not match, identity becomes (64-bit serial from the boot sector, size) on both OSes, and existing Windows catalogs get a one-time alias row `disk_alias(serial_old, serial_new)` the first time a disk is seen with both values. exFAT/FAT: both OSes give the same 32-bit serial (Linux prints `XXXX-XXXX`). ext4/xfs/btrfs: UUID (Windows via WSL already uses it). **Verify on a real NTFS disk read on both OSes before merging any Pi catalog into the PC catalog** (this becomes a manual test in section 11 and a step in M0).
+
 ## 5. Linux layer in detail
 
 ### 5.1 Detecting disks
@@ -129,6 +167,8 @@ Checks inside the script, before anything runs:
 recovery ALL=(root) NOPASSWD: /usr/local/sbin/rt-mount
 ```
 The script and the sudoers file are installed by `install.sh` (section 8) and live in the repo under `deploy/linux/`.
+
+**Reading files owned by other users.** ext4/xfs/btrfs keep their on-disk permissions, so the `recovery` user cannot read a root-owned 0600 file on a read-only mount. The unit gets `AmbientCapabilities=CAP_DAC_READ_SEARCH` (bypasses read and search checks only; it cannot write, and the mount is read-only anyway). `CapabilityBoundingSet=` must still contain what `sudo` and `mount` need (`CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`). **Unverified, so M0 spike 3 tests it.** Fallback if `sudo` fails under the bounding set: replace sudo by a small root-owned `rt-mount.service` listening on a Unix socket (`/run/rt-mount.sock`, mode 0660, group `recovery`) that accepts only the two validated commands. NTFS, exFAT and FAT mounts instead use `uid=recovery,gid=recovery,umask=0222`.
 
 ### 5.5 Mount journal and crash safety
 Reuse `RunStateService`/`IRunStateStore`: a lease for every mount. At each start, leases whose process is gone are freed and their mounts unmounted through the helper (same idea as the WSL journal). On shutdown the service unmounts everything it mounted.
@@ -241,18 +281,22 @@ Consequences and work:
 
 Each milestone ends with: `dotnet build` and `dotnet test` green on Windows, one commit (or a few), README/PLAN updated.
 
+**M0: facts from the Pi** (section 14): `collect-samples.sh`, five spikes, samples committed. No production code.
+
 **M1: DAL split and Linux providers**
 1. Add `.gitattributes` (`* text=auto`, `*.sh text eol=lf`, `*.sln* text eol=crlf`) so line endings stop showing as changes. Do this first, in its own commit.
-2. Create `RecoveryDAL.Windows`; move the Windows files; keep names and namespaces working.
-3. `RecoveryDAL` → `net10.0`; fix what no longer compiles.
-4. Section 4 model changes; `PathSafetyValidator` without drive letters.
+2. GitHub Actions build on Windows and Ubuntu (section 17), so every later step gets a Linux result.
+3. `IPathRules` through the BLL (section 4b); the 68 tests stay green. `DestinationNameRules` with tests.
+3b. Create `RecoveryDAL.Windows`; move the Windows files; keep names and namespaces working.
+3c. `RecoveryDAL` → `net10.0`; fix what no longer compiles. `RecoveryBLL.Tests` → `net10.0` with OS traits.
+4. Section 4 model changes; `PathSafetyValidator` without drive letters; volume identity rule from M0.
 5. `RecoveryDAL.Linux`: `LsblkParser`, providers, `LinuxProtectedLocations`, `IPartitionMounter`, helper script, default folders.
 6. `AddRecoveryPlatform`; make `RecoveryCli` `net10.0` and run on both OSes.
 7. Tests from section 9 (parsers, protected locations, validator).
    Done when: the CLI builds for `win-x64` and `linux-arm64`, tests are green, and `rtcatalog disks` on the Pi lists the real disks and partitions.
 
 **M2: Web foundation**
-`RecoveryWeb` project, Setup/Login, layout (Bootstrap), Home, Disks, `JobRunner` + SignalR, Scan page, per-disk catalogs. Done when: on the Pi, log in, tick a partition, press Start, see live progress, and find `<disk-id>.db` in `CATALOG_DIR`.
+`RecoveryWeb` project, Setup/Login, layout (Bootstrap, local files), Home, Disks, `JobRunner` + `jobs.db` + SignalR (section 15), Scan page, per-disk catalogs (15.4), security headers (15.5). Done when: on the Pi, log in, tick a partition, press Start, see live progress, and find `<disk-id>.db` in `CATALOG_DIR`.
 
 **M3: Report, Copy, Catalogs**
 Report (per disk and combined), Copy (plan, start, resume), Catalogs page (download, combine). `WebDeletionConfirmer`. Done when the three-step flow from the README works in the browser.
@@ -260,7 +304,7 @@ Report (per disk and combined), Copy (plan, start, resume), Catalogs page (downl
 **M4: Disk map, Junk, Cleanup, Settings** (CSS blocks, two-step delete, undo).
 
 **M5: Deployment**
-`deploy/linux/`, publish scripts, README section "Run on a Raspberry Pi", retire `RecoveryUI` (remove from the solution once feature parity is confirmed).
+Section 16 (update, uninstall, shutdown, healthz), `deploy/linux/`, publish scripts, README section "Run on a Raspberry Pi", retire `RecoveryUI` (remove from the solution once feature parity is confirmed).
 
 **M6 (later)** Roadmap phases 4, 5b, 5 (corrupt files, surface scan with `smartctl`, PhotoRec/undelete/imaging), written platform-neutral.
 
@@ -273,21 +317,139 @@ Report (per disk and combined), Copy (plan, start, resume), Catalogs page (downl
 - [ ] `kill -9` the service during a mount; after restart the mount is freed.
 - [ ] Wrong password delays; no page works without login; the browser can be closed during a scan and the scan continues.
 - [ ] A catalog made on the Pi merges into the PC catalog and recognises the same disk (identity check, section 4.5).
+- [ ] Linux names: a file `a`, two files `A.jpg`/`a.jpg`, and a Latin-1 name on an ext4 disk are reported (not silently dropped); a copy to NTFS renames `a:b.txt` and lists it.
+- [ ] Same NTFS disk scanned on Windows and on the Pi gives the same disk identity (section 4b).
+- [ ] ext4 files owned by another uid are readable (section 5.4) and the disk is still untouched afterwards.
 - [ ] Throughput: hash speed on the Pi 4 for HDD and for SSD, noted in PLAN.md.
 
 ## 12. Risks
 | Risk | Mitigation |
 |---|---|
-| I cannot build or run .NET in the assistant environment | Small steps, Timo runs build/test and returns the output; Pi tests by hand |
+| I cannot run the Pi | CI on Ubuntu (17), samples from `collect-samples.sh` (14), Timo runs the manual checklist |
 | Volume identity differs between Windows and Linux | `VolumeSerial.Normalize` + real-disk check (section 4.5) before merging catalogs from both |
 | Mount helper is a root-level entry point | Fixed options, strict argument checks, tests, narrow sudoers rule |
 | Pi under-voltage with bus-powered disks | Powered USB hub; mention in the README |
 | Web UI exposes delete operations on the LAN | Login, CSRF, two-step delete, listen on LAN only on the Pi |
 | Per-disk catalogs hide cross-disk duplicates | Combined catalog for Report/Copy (section 7) |
-| Windows-only assumptions hidden in the BLL | File list in section 1, tests with Linux-style paths |
+| Windows-only assumptions hidden in the BLL | File list in section 1, `IPathRules` (4b), tests with Linux-style paths |
+| Case-clash and non-UTF-8 names cannot be catalogued | Reported and counted, never silent (4b); suffix scheme later |
+| NTFS serial differs between OSes | M0 spike, alias table (4b) |
+| `sudo` helper vs capability bounding set | M0 spike 3; fallback: root helper behind a Unix socket |
+| No hardware SHA-256 on the Pi 4 | Measured in M0; xxHash128 is the fingerprint, SHA-256 only for verify |
 
-## 13. Open questions
-1. Per-disk catalogs: is the interpretation in section 7 right (one `.db` per source disk, merged for reports)?
-2. Is there room for a combined catalog on the Pi, or should combining always happen on the PC?
-3. Should `RecoveryUI` be removed from the solution at M5, or kept in the repo as archived code?
-4. HTTPS on the LAN: needed at M5, or later?
+## 13. Decisions on the open questions (2026-11-30)
+
+The earlier questions are answered here so the work can start. Each can be reversed before the milestone that uses it.
+
+| # | Question | Decision | Why |
+|---|---|---|---|
+| 1 | Per-disk catalogs, as in section 7? | **Yes.** One `<disk-id>.db` per catalogued volume; a folder scan on that volume goes into the same file. Cross-disk views use a combined catalog. | Matches "one catalog file per disk"; each file can be copied off the Pi. |
+| 2 | Room for a combined catalog on the Pi? | **Allowed, never required.** Size is about 425 bytes per file (real data: 60 MB for 141,525 files), so 1 million files is about 430 MB and 5 million about 2 GB. "Combine" checks that free space is at least 2 times the sum of the selected files and refuses otherwise. `combined.db` is derived data and can always be rebuilt, so it may be deleted freely (with the normal two-step check). | The Pi's SD card is usually 32 GB or more; the PC remains the place for very large sets. |
+| 3 | `RecoveryUI` at M5 | **Remove it from the solution at M5 and tag the last commit `winforms-final`.** The folder is deleted in the same commit, and the tag keeps it recoverable. | No dead code to maintain; nothing is lost. |
+| 4 | HTTPS | **HTTP in M5; optional HTTPS in M6.** `install.sh --https` creates a self-signed certificate and sets Kestrel to use it. The README says plainly that HTTP on a LAN can be read by others on it. | A browser warning for self-signed certificates is a usability cost; the first release is for a home LAN. |
+| 5 | Hostname | `discpi.local` (from decision 4 in section 0), set by `install.sh` through `hostnamectl`; `avahi-daemon` is already on Raspberry Pi OS. Windows machines older than 10 may need Bonjour; the IP address works as well. | |
+| 6 | Where does the Pi keep catalogs if the SD card is small? | `CATALOG_DIR` may point to a **dedicated app disk** (never a source disk): the check in section 5.6 refuses a catalog on a disk being scanned, so one external SSD can hold catalogs and logs for all sources. | Also reduces SD-card wear. |
+
+## 14. M0: collect facts on the Pi before building (no code risk)
+
+The assistant cannot touch the Pi, so the first milestone is a data-gathering script. It replaces guessing and gives the parser tests real input.
+
+`deploy/linux/collect-samples.sh` (read-only; writes one text file, no mounts, no writes to any disk):
+- `uname -a`, `cat /etc/os-release`, `dotnet --info` (if installed), `free -m`, `df -h`, `cat /proc/cpuinfo | grep -i "model\|features"` (shows whether the CPU has `sha2`/`aes`).
+- `lsblk --json --bytes --paths -o NAME,KNAME,TYPE,PKNAME,SIZE,MODEL,SERIAL,VENDOR,TRAN,ROTA,RM,HOTPLUG,RO,FSTYPE,LABEL,UUID,PARTN,MOUNTPOINTS,DISC-GRAN` and the same without `--json`.
+- `cat /proc/mounts`, `blkid`, `lsusb -t`, `dmesg | grep -i "uas\|usb-storage\|under-voltage"`.
+- `sudo -n true` result (is passwordless sudo set up), `getcap` and `systemd --version`.
+- Per partition (only if it is **already mounted** by the OS): `findmnt -J`. Nothing is mounted by the script.
+
+Spikes to run by hand with the output saved next to the samples (each is a yes/no with a number):
+1. **NTFS serial**: for one NTFS disk, record the Windows serial (`fsutil fsinfo ntfsinfo X:` gives the 64-bit serial; `vol X:` the 32-bit) and the Linux one (`blkid`). Settles the identity rule in section 4b.
+2. **Read permissions**: mount an ext4 disk read-only by hand, create nothing, and see whether the `recovery` user can read files owned by another uid; then test `AmbientCapabilities=CAP_DAC_READ_SEARCH` in a throwaway unit (section 5.4).
+3. **sudo + capability bounding set**: confirm that `sudo /usr/local/sbin/rt-mount` still works from a unit with a restricted `CapabilityBoundingSet`. If it does not, use the fallback in section 5.4.
+4. **Hash speed**: `openssl speed -evp sha256` and a timed `sha256sum` of a 1 GB file from the USB disk. Needed because the Raspberry Pi 4 CPU (Cortex-A72) has **no hardware SHA-256**; expect about 60 to 100 MB/s, which is slower than a USB 3.0 HDD can deliver (100 to 150 MB/s). That matters only for the SHA-256 verify step; the xxHash128 fingerprint is fast enough. The number goes into PLAN.md.
+5. **UAS quirks**: some USB-SATA bridges misbehave with UAS under heavy read. Note the bridge's `idVendor:idProduct` and whether a long `dd if=/dev/sdX of=/dev/null bs=1M count=20000` finishes cleanly.
+
+Done when the sample file is in `tests/RecoveryDAL.Linux.Tests/Samples/` and the five spike results are written in section 11.
+
+## 15. Web layer: contracts
+
+### 15.1 Page and endpoint map
+All pages need login except `/Login` and `/Setup`. `POST` always carries the anti-forgery token. Handlers only call a service and return a redirect or JSON; no logic in the page.
+
+| Page | GET shows | POST / handler |
+|---|---|---|
+| `/` Home | totals, one "Next step" sentence, running job, last error | none |
+| `/Disks` | physical disks, partitions, file system, bus, free space; **System** disk greyed out and not selectable; unsupported partitions with the reason | `?handler=Refresh` |
+| `/Scan` | the tick list from Disks, folder picker below a mounted partition, options (Expert) | `Start` returns `jobId`, then redirects to `/Jobs/{id}` |
+| `/Jobs/{id}` | live progress, log (Expert), Cancel | `Cancel` |
+| `/Report` | tiles, per type and per disk tables, the sentence ("One copy of everything needs 135.77 GB"), duplicate check | `VerifyDuplicates` starts a job |
+| `/Copy` | step 1 destination (disk or folder), step 2 plan, step 3 start, same wording as the desktop app | `Plan`, `Start`, `Resume` |
+| `/DiskMap` | CSS treemap, legend, expert: tree and extension list | `?prefix=` zooms |
+| `/Junk`, `/Cleanup` | tabs as in the desktop app | `Plan`, `Approve`, `Confirm`, `Undo` |
+| `/Catalogs` | per-disk files with size and last scan, download, combine, delete | `Combine` (job), `Delete` (two-step) |
+| `/Settings`, `/Account` | paths, thread count, expert mode (stored as a cookie plus `settings.json`), change password | |
+
+- **Folder picker** is server side and restricted: on Linux it lists only below `/mnt/recovery/<id>`; on Windows only drives and folders that pass `PathSafetyValidator`. The page never accepts a free path that has not passed `PathSafetyValidator` again on the server (the browser is not trusted).
+- JSON endpoints for the live parts: `GET /api/jobs/current`, `GET /api/disks`. Nothing else is public API.
+
+### 15.2 Jobs
+`jobs.db` (SQLite, in `LOG_DIR`, never on a source disk):
+
+```
+jobs(id TEXT PK, kind TEXT, state TEXT, catalog TEXT, params_json TEXT, created, started, finished,
+     progress_json TEXT, error TEXT, confirm_json TEXT)
+state: queued | running | waiting-for-person | waiting-for-disk | cancelling | succeeded | failed | cancelled | interrupted
+```
+- On start of the service every job in `running` becomes `interrupted` and is **offered** for resume (never resumed on its own): the run-state journal frees mounts and `.rtpart` files first (existing logic), then the page shows "Continue" or "Forget".
+- Concurrency: one job per physical disk, at most **2 running jobs in total** on Linux (CPU and USB bandwidth), 1 copy per destination (existing destination lease). Others wait in `queued`.
+- A job is a thin wrapper: `IJob.Run(IProgress<ProgressInfo>, CancellationToken)` calls the existing BLL service. Progress is the existing `ProgressInfo`. The runner throttles to 4 updates per second per job.
+- `waiting-for-person` (deletion step 2) and `waiting-for-disk` (copy waiting for an unplugged disk) are real states, shown on Home so the person sees that something needs them. The deletion request has a 10 minute time-out and then counts as "no".
+
+### 15.3 SignalR (`/hubs/jobs`)
+Server to client: `Progress(jobId, ProgressInfo)`, `Log(jobId, level, text)`, `StateChanged(jobId, state)`, `ConfirmRequested(jobId, DeletionBatch summary)`. Client to server: none (all actions are POSTs, so the hub cannot change anything). A reconnecting page first loads `GET /api/jobs/current`, then listens, so a refresh or sleeping phone loses nothing. Falls back to polling every 2 s if WebSockets are blocked.
+
+### 15.4 Per-job catalog (section 7, how it is wired)
+- BLL services are registered as `Transient` and depend on `ICatalogStore`, which is a singleton today. Change to: a scoped `ICatalogContext { string Path }` set when the job starts, and `ICatalogStore` resolved from it. The web creates an `IServiceScope` per job. The CLI and WinForms keep one global catalog (their scope is the process).
+- `DiskService` is a singleton that remembers WSL mount roots for the session; on Linux the same role is played by the mount journal, so the web asks `IPartitionMounter`, not `DiskService`.
+- The catalog file name is `<normalized-serial>-<size>.db`. Opening it creates it with the existing schema. `SQLite` WAL mode stays; the three files `.db`, `-wal`, `-shm` are one catalog and are downloaded after a checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`).
+- Windows keeps `catalog.db` as "the catalog" with no change in behaviour unless the person turns on "one file per disk" (`CATALOG_MODE=perdisk`), so the PC keeps its single combined catalog by default.
+
+### 15.5 Web security checklist
+- Bootstrap and all scripts are served from `wwwroot` (no CDN): the Pi may have no internet, and no third party sees the page.
+- Headers: `Content-Security-Policy: default-src 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`.
+- Cookie `Secure` only when HTTPS is on (otherwise the browser would drop it on plain HTTP).
+- Host header allow-list: `localhost`, the hostname, the IPs of the machine; protects the Windows localhost server from DNS-rebinding.
+- Deleting and moving always require the approval code and the second confirmation; **the server recomputes the code from the stored plan**, never trusts the code the browser sends beyond comparing it.
+- Download of a catalog streams a copy made with `VACUUM INTO` (a consistent snapshot), not the live file.
+- Request size limits, no file upload except a catalog `.db` to merge (size limit, opened read-only with `PRAGMA quick_check` first).
+
+## 16. Operations on the Pi
+
+| Topic | Decision |
+|---|---|
+| Logs | Console logger to journald (`journalctl -u recovery-toolkit`), plus the existing log file in `LOG_DIR` rotated by size (10 files of 10 MB). |
+| Clock | The Pi has no real-time clock. Time comes from `systemd-timesyncd` (default); the job page shows a warning when the system clock is before 2026, because `first_seen`/`last_seen` would be wrong. Copied files keep their original modified time, so the data is unaffected. |
+| SD card wear | Catalogs, `jobs.db` and logs on a dedicated app disk when present (decision 6). SQLite `synchronous=NORMAL`, WAL, no per-file transactions (the scan already batches). |
+| Memory | The consolidation plan holds the whole catalog in memory (about 200 to 300 MB per million files, section 3.7). On a Pi with 4 GB that limits a combined plan to roughly 5 million files; the Copy page shows the file count and refuses above a configured limit with advice to plan on the PC. Per-disk work is not affected. |
+| Power | Bus-powered disks need a powered USB hub. `dmesg` under-voltage lines are shown on the Disks page as a warning (read from `/sys/devices/platform/soc/soc:firmware/get_throttled` when it exists). |
+| Updates | `deploy/linux/update.sh <publish.zip>` stops the unit, swaps `/opt/recovery-toolkit`, keeps `/etc/recovery-toolkit` and `/var/lib/recovery-toolkit`, starts the unit, and restores the previous folder if the service does not answer `/healthz` in 30 s. Jobs are `interrupted` and offered for resume afterwards. |
+| Shutdown | The service stops jobs cleanly on `SIGTERM` (no new files, current file's `.rtpart` is kept), unmounts what it mounted, and the unit has `TimeoutStopSec=120`. The Home page has "Shut down the Pi" (two-step, calls `sudo shutdown`, allowed by a second narrow sudoers line) so disks are not pulled from a running system. |
+| Backups of settings | `/etc/recovery-toolkit` (small) is part of the README's "what to back up". Catalogs are the valuable data and can be downloaded at any time. |
+| Uninstall | `deploy/linux/uninstall.sh`: removes unit, helper and sudoers; asks before touching catalogs. |
+
+## 17. Build, CI and repository work
+
+- `.gitattributes` first (M1 step 1).
+- **Targets:** `RecoveryBLL.Tests` becomes `net10.0`; tests that need Windows (`WindowsProtectedLocations`, LocalDB) are tagged `[Trait("os","windows")]` and skipped elsewhere, so the same suite runs on Ubuntu.
+- **GitHub Actions** (`.github/workflows/build.yml`): jobs `windows-latest` (build all, test) and `ubuntu-latest` (build all except `RecoveryUI`, test, `dotnet publish -r linux-arm64`, upload artifact). This replaces "I cannot run .NET here": every push gets a real Linux result. SQL Server tests stay opt-in.
+- Solution: `data-recovery.slnx` gets the new projects; `RecoveryUI` builds only on Windows (`Condition` on OS) until it is removed.
+- Package additions: `RecoveryWeb` uses only ASP.NET Core (in the shared framework), `Microsoft.AspNetCore.SignalR` (in the framework), no front-end build tools (no Node, no npm): Bootstrap and a small `site.js` are checked in as static files. No new package in the DAL.
+- Branch rules: work on `web-linux`, small commits per step, the first line of the commit says the milestone (`M1.3: IPathRules in BLL`). Commits only under Timo's own git identity.
+
+## 18. Definition of done (whole project)
+
+1. On a Pi 4: log in from a laptop, tick a USB partition, scan it, see the report, and find `<disk-id>.db` in the catalog folder.
+2. The same catalog merges on the Windows PC with `rtcatalog merge` and the disk is recognised as the same disk (identity test passed on a real NTFS disk and a real exFAT disk).
+3. A copy plan and a copy from two Pi-mounted sources to a destination disk, with a Linux name that Windows cannot hold being renamed and listed.
+4. Nothing was ever written to a source disk (hash of first and last MB before and after, section 11), and a deletion needs both confirmations in the browser.
+5. All tests green on Windows and Ubuntu; the sample-driven parser tests pass; the manual checklist in section 11 is ticked and the results written down.
+6. PLAN.md section 10 and this file agree; `README.md` has "Run on a Raspberry Pi".

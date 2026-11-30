@@ -781,4 +781,10 @@ RecoveryUI (WinForms)  frozen    retired once RecoveryWeb has the same features
 ### 10.8 Working notes
 - Work happens on branch `web-linux`. Commits only under Timo's own git identity, never with Claude as author.
 - Build and tests run on Windows (`dotnet build`, `dotnet test`); the Pi is tested by hand.
+- Added 2026-11-30 after reading the code (details in WEB-LINUX-PLAN sections 4b and 13 to 18):
+  - **Catalog format stays as is** (paths relative to the volume root, `\` separators, case-insensitive). An `IPathRules` layer at the DAL edge converts to Linux paths, so Pi and PC catalogs merge. Names Linux allows but the catalog cannot hold (case clashes, `\` in names, non-UTF-8) are reported, never silently dropped. Linux names Windows cannot hold are renamed in the copy plan and listed.
+  - **Volume identity** across Windows and Linux (NTFS serial is 32-bit on Windows, 64-bit on Linux) is checked on a real disk first (M0).
+  - Decisions: one `.db` per disk with an optional rebuildable `combined.db` (about 425 bytes per file); `RecoveryUI` removed at M5 and tagged `winforms-final`; HTTP first, optional HTTPS later.
+  - New first milestone **M0**: a read-only script collects real `lsblk` samples and runs five spikes on the Pi (NTFS serial, read permissions, sudo with capabilities, SHA-256 speed, USB UAS). The Pi 4 has no hardware SHA-256.
+  - GitHub Actions builds and tests on Windows and Ubuntu from M1 on.
 - Detailed plan, interface map, milestones and Pi checklist: [docs/WEB-LINUX-PLAN.md](docs/WEB-LINUX-PLAN.md). Keep section 10 as the summary and put details there, so the plan does not split up.
