@@ -722,3 +722,62 @@ Already available in this setup: `code-review`, `code-simplifier`, `engineering`
   - The steps are named "Step 1 — Choose your backup disk", "Step 2 — Preview (nothing is written yet)", "Step 3 — Start copying". Each has an explanation, and only the next sensible button is enabled (no preview without a destination, no copy without a preview).
   - Idea for later: the same kind of "what does this do" block on the Catalog and Report pages, and a short page comparing Copy and Deep recovery.
 - Next step for the data: catalog every disk (UI "Catalog disks" or `rtcatalog scan`), including the other PC, then `rtcatalog plan <2 TB disk> <1 TB disk>` and check the plan before `copy`.
+
+## 10. Cross-platform web version (Windows + Raspberry Pi 4)
+
+Decided 2026-11-30. Goal: run the same toolkit on Windows and on a Raspberry Pi 4 (USB 3.0), used from a browser on the local network, with no CLI or SSH needed for normal use. **No Java port:** the code is C#/.NET 10, which runs on Linux ARM64, and the BLL is already platform-neutral.
+
+### 10.1 Layers
+
+```
+RecoveryBLL            net10.0   unchanged: models, services, interfaces
+RecoveryDAL            net10.0   platform-neutral: SQLite, SQL Server, XML, .env, file walker, file store
+RecoveryDAL.Windows    net10.0-windows   volumes, physical devices (IOCTL), protected locations, WSL, keep-awake
+RecoveryDAL.Linux      net10.0   disks/partitions (lsblk, /proc/mounts), read-only mounts, protected locations, smartctl
+RecoveryWeb            net10.0   ASP.NET Core, Razor Pages, Bootstrap 5, SignalR  (new main frontend)
+RecoveryCli            net10.0   thin, stays (scripts, testing on the Pi)
+RecoveryUI (WinForms)  frozen    retired once RecoveryWeb has the same features
+```
+
+- Dependencies stay one way: `Web/CLI → BLL ← DAL.*`. The OS-specific DAL is chosen at startup (`OperatingSystem.IsLinux()` / `IsWindows()`).
+- One build for `win-x64` and `linux-arm64`. On Windows the server listens on `127.0.0.1` only; on the Pi it listens on the LAN (`pi.local` via mDNS).
+- Disks are **detected at runtime**, nothing is hard-coded: Linux reads `lsblk --json` and `/proc/mounts`; Windows keeps its own providers.
+
+### 10.2 Web interface
+- Razor Pages + Bootstrap 5 + a little JavaScript. Coloured, clickable blocks made with CSS.
+- Long jobs (scan, hash, copy) run in a `BackgroundService` and keep going when the browser closes. Live progress through SignalR. Reuse `RunStateFile` and the resume logic.
+- **Disk map:** `DiskMapService` already computes the rectangles. Render them as absolutely positioned `div`s (percent coordinates), colours from `config/dictionaries.xml`, double-click to zoom. No canvas needed.
+- Pages in order: Login, Home, Scan, Report, Copy; then Disk map, Junk, Cleanup. UI language: English.
+- Two-step confirmation for anything that deletes stays exactly as in the desktop app.
+
+### 10.3 Partitions and file systems (Linux)
+- Model: physical disk → partitions → file system. Every partition is its own source.
+- Supported: NTFS, exFAT, FAT32, ext4, btrfs, xfs. **Out of scope:** LVM, BitLocker.
+- Always read-only, under `/mnt/recovery/<id>`: NTFS `ro` (ntfs-3g or ntfs3); ext4 `ro,noload` (no journal replay); xfs `ro,norecovery`; btrfs `ro`.
+- Mounting goes through one small helper script that the service may call via a narrow `sudoers` rule (only `mount -o ro` and `umount` under `/mnt/recovery`). The web server does not run as root.
+- Crash safety: a journal of active mounts, unmounted automatically at the next start (same idea as the WSL journal).
+- Protected locations on Linux: `/`, `/boot`, `/etc`, `/proc`, `/sys`, `/dev`, and the app's own data folder. Rule "catalog never on a source disk" stays: compare the device of the catalog path with the device being scanned.
+
+### 10.4 Catalogs on the Pi
+- **One catalog file per source disk** (`<disk-id>.db`), because the Pi has little storage. Folder set with `CATALOG_DIR` (default `/var/lib/recovery-toolkit/catalogs/` on Linux).
+- Each file can be downloaded from the web UI and merged on the PC with the existing `rtcatalog merge`.
+- Needs work in the web layer: a catalog is chosen per job instead of one global `DB_CONNECTION`.
+
+### 10.5 Login
+- One user. First start shows a setup page to choose a password. Stored with the ASP.NET password hasher, cookie login, limit on failed attempts.
+- Plain HTTP on the LAN can be sniffed. Optional later: HTTPS with a self-signed certificate.
+
+### 10.6 Pi 4 notes
+- 64-bit Raspberry Pi OS, USB 3.0 for the disks, a powered USB hub for bus-powered disks. Catalogs and logs on the Pi's storage, never on a source disk.
+- SHA-256 is slower than on a PC, but the disk is usually the bottleneck.
+
+### 10.7 Order of work
+1. Split the DAL and build the Linux providers; check the BLL for Windows assumptions (drive letters, `\`, "WSL"); tests on sample `lsblk` output.
+2. `RecoveryWeb`: login, Home, Scan, Report, Copy.
+3. Disk map, Junk, Cleanup.
+4. `systemd` unit, install script, `linux-arm64` publish.
+5. Then roadmap phases 4, 5b and 5, built platform-neutral (external tools `smartctl`, `ffprobe`, PhotoRec exist on Linux too).
+
+### 10.8 Working notes
+- Work happens on branch `web-linux`. Commits only under Timo's own git identity, never with Claude as author.
+- Build and tests run on Windows (`dotnet build`, `dotnet test`); the Pi is tested by hand.
