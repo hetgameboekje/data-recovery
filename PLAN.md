@@ -781,3 +781,4 @@ RecoveryUI (WinForms)  frozen    retired once RecoveryWeb has the same features
 ### 10.8 Working notes
 - Work happens on branch `web-linux`. Commits only under Timo's own git identity, never with Claude as author.
 - Build and tests run on Windows (`dotnet build`, `dotnet test`); the Pi is tested by hand.
+- Detailed plan, interface map, milestones and Pi checklist: [docs/WEB-LINUX-PLAN.md](docs/WEB-LINUX-PLAN.md). Keep section 10 as the summary and put details there, so the plan does not split up.
