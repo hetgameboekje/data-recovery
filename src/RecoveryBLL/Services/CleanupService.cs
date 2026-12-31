@@ -114,7 +114,7 @@ public sealed class CleanupService(
         if (on.Contains(CleanupCategory.ExactCopy)) FindExactCopies(all, progress, sw, ct, ref unreadable);
         if (on.Contains(CleanupCategory.SameVideo)) FindSameVideos(all, decisions, progress, sw, ct, ref unreadable);
 
-        foreach (var f in src.Where(f => f.Category == null && !f.Protected && f.BundleRoot == null))
+        foreach (var f in src.Where(f => f.Category == null && !f.Protected && f.BundleRoot == null && !f.Undecided))
         {
             ct.ThrowIfCancellationRequested();
             if (on.Contains(CleanupCategory.Broken) && BrokenReason(f, ref unreadable) is { } why)
@@ -197,7 +197,7 @@ public sealed class CleanupService(
                     var info = ImageHeaderReader.Read(s, f.Ext);
                     (w, h, camera) = (info.Width, info.Height, info.Camera != null);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { unreadable++; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { unreadable++; }   // damaged header
                 if (i % 2000 == 0) progress?.Report(new ProgressInfo("Reading picture sizes", i, src.Count, 0, 0, sw.Elapsed));
             }
             facts.Add(new FileFactsDto(i, 0, f.Rel, f.Ext, f.Size, f.Type, w, h, camera));
@@ -351,6 +351,8 @@ public sealed class CleanupService(
     public CleanupRunResult Execute(CleanupPlan plan, IReadOnlyCollection<CleanupItem> items, IProgress<ProgressInfo>? progress, CancellationToken ct)
     {
         var held = new List<string>();
+        var entries = new List<CleanupLogEntry>();
+        string? logFile = null;
         try
         {
             foreach (var place in new[] { plan.Target, plan.MasterRoot }.OfType<string>())
@@ -361,13 +363,16 @@ public sealed class CleanupService(
             using var awake = keepAwake.Begin("Recovery Toolkit is cleaning up");
             var ordered = items.OrderBy(i => i.Action == CleanupAction.ToTarget ? 0 : 1).ToList();
             var result = Move(ordered.Select(i => (i.SourcePath, i.DestPath, i.Size, (long?)i.MtimeTicks, i.Keep)).ToList(),
-                "Clean up", progress, ct, out var entries);
+                "Clean up", progress, ct, entries);
             if (plan.MasterRoot != null && result.Completed) RemoveEmptyFolders(plan.Source, includeRoot: true);
             else RemoveEmptyFolders(entries.Select(e => System.IO.Path.GetDirectoryName(e.From)!), plan.Source);
-            return result with { LogFile = entries.Count > 0 ? logs.Save(entries) : null };
+            if (entries.Count > 0) logFile = logs.Save(entries);
+            return result with { LogFile = logFile };
         }
         finally
         {
+            // A run that fails halfway must still leave the undo record of what was already moved.
+            if (logFile == null && entries.Count > 0) logs.Save(entries);
             foreach (var h in held) runState.Release(LeaseKind.CopyDestination, h);
         }
     }
@@ -380,15 +385,14 @@ public sealed class CleanupService(
         var last = logs.Latest() ?? throw new RecoveryServiceException("There is nothing to undo.");
         using var awake = keepAwake.Begin("Recovery Toolkit is undoing a clean up");
         var back = last.Entries.Reverse().Select(e => (e.To, e.From, e.Size, (long?)null, (string?)null)).ToList();
-        var result = Move(back, "Undo", progress, ct, out _, exactTarget: true);   // folders are left as they are
+        var result = Move(back, "Undo", progress, ct, [], exactTarget: true);   // folders are left as they are
         if (result.Completed && result.Errors == 0) logs.MarkUndone(last.File);
         return result with { LogFile = last.File };
     }
 
     CleanupRunResult Move(IReadOnlyList<(string From, string To, long Size, long? Mtime, string? Keep)> moves, string what,
-                       IProgress<ProgressInfo>? progress, CancellationToken ct, out List<CleanupLogEntry> entries, bool exactTarget = false)
+                       IProgress<ProgressInfo>? progress, CancellationToken ct, List<CleanupLogEntry> entries, bool exactTarget = false)
     {
-        entries = [];
         var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var mounted = disks.GetMountedRoots();
         long moved = 0, movedBytes = 0, skipped = 0, errors = 0, done = 0, total = moves.Sum(m => m.Size), doneBytes = 0;
@@ -415,10 +419,10 @@ public sealed class CleanupService(
                 taken.Add(dest);
                 if (SameVolume(m.From, dest)) files.Rename(m.From, dest);
                 else CopyThenRemove(m.From, dest, m.Size, ct);
-                SyncCatalog(mounted, m.From, dest);
-                entries.Add(new CleanupLogEntry(m.From, dest, m.Size));
+                entries.Add(new CleanupLogEntry(m.From, dest, m.Size));   // first: the file has moved, so Undo must know
                 moved++;
                 movedBytes += m.Size;
+                SyncCatalog(mounted, m.From, dest);
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or RecoveryServiceException)
