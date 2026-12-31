@@ -48,7 +48,8 @@ public static class Mp4Structure
                 n = (long)BinaryPrimitives.ReadUInt64BigEndian(h.Slice(8, 8));
             }
             else if (n == 0) n = size - pos;
-            if (n < 8 || !type.All(c => c >= 0x20 && c < 0x7F)) break;
+            if ((n >= 0 && n < 8) || !type.All(c => c >= 0x20 && c < 0x7F)) break;
+            if (n < 0 || n > size - pos) n = size - pos + 1;   // runs past the end (cut off or garbage): no overflow
             boxes.Add(new Box(type, pos, n));
             pos += n;
         }
@@ -133,11 +134,20 @@ public static class ImageIntegrity
         var tail = new byte[tailLen];
         s.Seek(size - tailLen, SeekOrigin.Begin);
         s.ReadExactly(tail);
+        if (ext is "jpg" or "jpeg" or "jpe" or "jfif" or "png" or "gif")
+        {
+            // Recovered and downloaded pictures often carry the wrong extension: judge what the file really is.
+            if (head.AsSpan().StartsWith((ReadOnlySpan<byte>)[0xFF, 0xD8, 0xFF])) ext = "jpg";
+            else if (head.AsSpan().StartsWith((ReadOnlySpan<byte>)[0x89, 0x50, 0x4E, 0x47])) ext = "png";
+            else if (head.AsSpan().StartsWith("GIF8"u8)) ext = "gif";
+            else if (head.AsSpan().StartsWith("RIFF"u8) || head.AsSpan().StartsWith("BM"u8) || head.AsSpan(4).SequenceEqual("ftyp"u8))
+                return null;   // WebP, BMP or HEIC under another name: not judged
+        }
         switch (ext)
         {
             case "jpg" or "jpeg" or "jpe" or "jfif":
                 if (head[0] != 0xFF || head[1] != 0xD8) return "not a JPEG (no start marker)";
-                return tail.AsSpan().IndexOf((ReadOnlySpan<byte>)[0xFF, 0xD9]) < 0 ? "cut off: the JPEG has no end marker" : null;
+                return tail.AsSpan().IndexOf((ReadOnlySpan<byte>)[0xFF, 0xD9]) < 0 && !HasAppendedVideo(s) ? "cut off: the JPEG has no end marker" : null;
             case "png":
                 if (head[0] != 0x89 || head[1] != (byte)'P') return "not a PNG (no signature)";
                 return tail.AsSpan().IndexOf("IEND"u8) < 0 ? "cut off: the PNG has no end chunk" : null;
@@ -147,5 +157,23 @@ public static class ImageIntegrity
             default:
                 return null;
         }
+    }
+
+    /// <summary>A "motion photo" is a JPEG with an MP4 behind it: the end marker is then far from the end of the file.</summary>
+    static bool HasAppendedVideo(Stream s)
+    {
+        const int Pattern = 10;   // FF D9, 4 bytes box size, "ftyp"
+        var buf = new byte[64 * 1024];
+        int kept = 0, n;
+        s.Seek(0, SeekOrigin.Begin);
+        while ((n = s.Read(buf, kept, buf.Length - kept)) > 0)
+        {
+            int len = kept + n;
+            for (int i = 0; i + Pattern <= len; i++)
+                if (buf[i] == 0xFF && buf[i + 1] == 0xD9 && buf.AsSpan(i + 6, 4).SequenceEqual("ftyp"u8)) return true;
+            kept = Math.Min(len, Pattern - 1);
+            buf.AsSpan(len - kept, kept).CopyTo(buf);
+        }
+        return false;
     }
 }

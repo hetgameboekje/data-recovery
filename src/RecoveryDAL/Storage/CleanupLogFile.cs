@@ -16,7 +16,7 @@ public sealed class CleanupLogFile(string logDirectory) : ICleanupLogStore
     public string Save(IReadOnlyList<CleanupLogEntry> entries)
     {
         Directory.CreateDirectory(folder);
-        var file = Path.Combine(folder, $"cleanup-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
+        var file = Path.Combine(folder, $"cleanup-{DateTime.Now:yyyyMMdd-HHmmss-fff}.csv");
         var sb = new StringBuilder("from;to;size\r\n");
         foreach (var e in entries) sb.Append(Quote(e.From)).Append(';').Append(Quote(e.To)).Append(';').Append(e.Size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
         File.WriteAllText(file, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
